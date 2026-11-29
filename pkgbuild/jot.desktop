@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Jot
+Comment=Quick Markdown notes that save themselves
+Comment[de]=Schnelle Markdown-Notizen, die sich selbst speichern
+Comment[da]=Hurtige Markdown-noter, der gemmer sig selv
+Exec=jot open
+Icon=jot
+Terminal=false
+Categories=Utility;TextEditor;
+Keywords=notes;scratchpad;markdown;Notizen;noter;
+StartupWMClass=jot
