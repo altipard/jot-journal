@@ -4,4 +4,11 @@ set -eu
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 "$ROOT/bin/build"
 cd "$ROOT/pkgbuild"
-exec makepkg -fsi "$@"
+# makepkg only knows pacman's cargo. When Rust comes from mise or rustup
+# instead, skip its dependency check rather than installing a second Rust;
+# everything jot needs at runtime is part of Omarchy.
+if pacman -Qq rust >/dev/null 2>&1 || pacman -Qq rustup >/dev/null 2>&1; then
+  exec makepkg -fsi "$@"
+else
+  exec makepkg -fi --nodeps "$@"
+fi

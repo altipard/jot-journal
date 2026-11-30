@@ -1,0 +1,8 @@
+#!/bin/sh
+# Renders the window offscreen with made-up entries into DIR (default
+# docs/). JOT_LANG=de and JOT_THEME=<theme folder> change language and colors.
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+cd "$ROOT"
+JOT_SHOTS="${1:-$ROOT/docs/shots}" cargo test screenshots -- --ignored

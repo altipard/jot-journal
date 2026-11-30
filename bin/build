@@ -2,10 +2,6 @@
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-mkdir -p "$ROOT/build"
-cd "$ROOT/build"
-
-qmake6 "$ROOT/jot.pro"
-make -j"$(nproc)"
-
-echo "Built $ROOT/build/jot"
+cd "$ROOT"
+cargo build --release --locked
+echo "Built $ROOT/target/release/jot"

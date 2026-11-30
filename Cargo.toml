@@ -1,0 +1,22 @@
+[package]
+name = "jot"
+version = "0.2.0"
+description = "A daily Markdown journal for Omarchy"
+license = "MIT"
+edition = "2024"
+
+[dependencies]
+chrono = { version = "0.4.45", features = ["unstable-locales"] }
+eframe = "0.37.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+trash = "5.4.0"
+
+[dev-dependencies]
+egui_kittest = { version = "0.37.0", features = ["wgpu", "snapshot", "eframe"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+tempfile = "3.27.0"
+
+[profile.release]
+strip = true
+lto = "thin"
