@@ -1,4 +1,5 @@
-//! Follows the language picked under Omarchy's Setup > Language, live.
+//! Follows the language picked in Jot's settings, or else the one under
+//! Omarchy's Setup > Language, live.
 //! Catalogs are flat JSON objects from English text to translation, one per
 //! Omarchy language code, compiled into the binary. A missing string falls
 //! back from `pt-BR` to `pt` to English, one step at a time. Date formats are
@@ -17,7 +18,9 @@ const CATALOGS: &[(&str, &str)] = &[
 ];
 
 pub struct I18n {
-    file: PathBuf,
+    /// Read in order; the first valid code wins. The first file is the one
+    /// the settings write.
+    files: Vec<PathBuf>,
     pub language: String,
     strings: HashMap<String, Value>,
     checked: Instant,
@@ -25,10 +28,43 @@ pub struct I18n {
 
 impl I18n {
     pub fn new(language_file: Option<PathBuf>) -> Self {
-        let file = language_file.unwrap_or_else(|| crate::journal::home().join(".config/omarchy/language"));
-        let mut i18n = Self { file, language: String::new(), strings: HashMap::new(), checked: Instant::now() };
-        i18n.load(&read_language(&i18n.file));
+        let home = crate::journal::home();
+        let files = match language_file {
+            Some(file) => vec![file],
+            None => vec![home.join(".config/jot/language"), home.join(".config/omarchy/language")],
+        };
+        let mut i18n = Self { files, language: String::new(), strings: HashMap::new(), checked: Instant::now() };
+        i18n.load(&i18n.current());
         i18n
+    }
+
+    fn current(&self) -> String {
+        self.files.iter().find_map(read_language).unwrap_or_else(|| "en".into())
+    }
+
+    /// The language picked in the settings, or None to follow the system.
+    pub fn chosen(&self) -> Option<String> {
+        self.files.first().filter(|_| self.files.len() > 1).and_then(read_language)
+    }
+
+    /// Picks a language for Jot alone, or None to follow the system again.
+    pub fn choose(&mut self, code: Option<&str>) -> std::io::Result<()> {
+        let file = &self.files[0];
+        match code {
+            Some(code) => {
+                if let Some(parent) = file.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(file, format!("{code}\n"))?;
+            }
+            None if self.files.len() > 1 => match std::fs::remove_file(file) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            },
+            None => {}
+        }
+        self.load(&self.current());
+        Ok(())
     }
 
     /// Re-reads the language file at most once a second; true when the
@@ -38,7 +74,7 @@ impl I18n {
             return false;
         }
         self.checked = Instant::now();
-        let language = read_language(&self.file);
+        let language = self.current();
         if language == self.language {
             return false;
         }
@@ -110,14 +146,14 @@ impl I18n {
     }
 }
 
-/// One registry code on the first line; anything else, or no file, is English.
-fn read_language(path: &PathBuf) -> String {
+/// One registry code on the first line; anything else, or no file, is None.
+fn read_language(path: &PathBuf) -> Option<String> {
     let code = std::fs::read_to_string(path).unwrap_or_default();
     let code = code.lines().next().unwrap_or("").trim().to_owned();
     let valid = !code.is_empty()
         && code.len() <= 6
         && code.split('-').next().is_some_and(|b| (2..=3).contains(&b.len()) && b.bytes().all(|c| c.is_ascii_lowercase()));
-    if valid { code } else { "en".into() }
+    valid.then_some(code)
 }
 
 /// The chrono locale for an Omarchy language code, for day and month names.
@@ -184,6 +220,21 @@ mod tests {
         let today = NaiveDate::from_ymd_opt(2026, 11, 30).unwrap();
         assert_eq!(i18n.day_name(today.pred_opt().unwrap().pred_opt().unwrap(), today), "Samstag, 28. November");
         assert_eq!(i18n.day_name(NaiveDate::from_ymd_opt(2025, 3, 2).unwrap(), today), "Sonntag, 2. März 2025");
+    }
+
+    #[test]
+    fn the_settings_choice_wins_over_the_system() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mine, system) = (tmp.path().join("jot/language"), tmp.path().join("omarchy"));
+        std::fs::write(&system, "da\n").unwrap();
+        let mut i18n = I18n { files: vec![mine.clone(), system], language: String::new(), strings: HashMap::new(), checked: Instant::now() };
+        i18n.load(&i18n.current());
+        assert_eq!((i18n.tr("Today"), i18n.chosen()), ("I dag".into(), None));
+        i18n.choose(Some("de")).unwrap();
+        assert_eq!((i18n.tr("Today"), i18n.chosen()), ("Heute".into(), Some("de".into())));
+        i18n.choose(None).unwrap();
+        assert!(!mine.exists());
+        assert_eq!(i18n.tr("Today"), "I dag");
     }
 
     #[test]

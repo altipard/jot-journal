@@ -1,8 +1,10 @@
-//! The journal on disk: one Markdown file per day, named `YYYY-MM-DD.md`, in
-//! one folder. Plain files keep the journal readable and editable by any
-//! other tool, and backed up by whatever already backs up the home folder.
+//! The journal on disk: a folder per month, `YYYY-MM/`, holding one Markdown
+//! file per day, `J_YYYY-MM-DD.md`, and any number of notes, named after the
+//! minute they were started, `N_YYYY-MM-DD_HHMM.md`. Plain files keep the
+//! journal readable and editable by any other tool, and backed up by whatever
+//! already backs up the home folder.
 
-use chrono::NaiveDate;
+use chrono::{NaiveDate, NaiveDateTime, Timelike};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
@@ -20,9 +22,31 @@ pub struct Entry {
     pub modified: SystemTime,
 }
 
+/// One file of the journal: a day's entry or a note.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Doc {
+    Day(NaiveDate),
+    Note(NaiveDateTime),
+}
+
+impl From<NaiveDate> for Doc {
+    fn from(date: NaiveDate) -> Self {
+        Doc::Day(date)
+    }
+}
+
+impl Doc {
+    pub fn date(self) -> NaiveDate {
+        match self {
+            Doc::Day(d) => d,
+            Doc::Note(at) => at.date(),
+        }
+    }
+}
+
 pub struct Journal {
     dir: PathBuf,
-    entries: BTreeMap<NaiveDate, Entry>,
+    entries: BTreeMap<Doc, Entry>,
 }
 
 impl Journal {
@@ -39,6 +63,7 @@ impl Journal {
         let dir = dir.into();
         fs::create_dir_all(&dir)?;
         let dir = dir.canonicalize()?;
+        migrate(&dir)?;
         let mut journal = Self { dir, entries: BTreeMap::new() };
         journal.rescan()?;
         Ok(journal)
@@ -48,74 +73,112 @@ impl Journal {
         &self.dir
     }
 
-    pub fn path(&self, date: NaiveDate) -> PathBuf {
-        self.dir.join(file_name(date))
+    pub fn path(&self, doc: impl Into<Doc>) -> PathBuf {
+        let doc = doc.into();
+        self.dir.join(doc.date().format("%Y-%m").to_string()).join(file_name(doc))
     }
 
+    /// How many days have an entry.
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.entries.keys().filter(|d| matches!(d, Doc::Day(_))).count()
     }
 
-    pub fn get(&self, date: NaiveDate) -> Option<&Entry> {
-        self.entries.get(&date)
+    pub fn get(&self, doc: impl Into<Doc>) -> Option<&Entry> {
+        self.entries.get(&doc.into())
     }
 
-    pub fn text(&self, date: NaiveDate) -> &str {
-        self.entries.get(&date).map_or("", |e| e.text.as_str())
+    pub fn text(&self, doc: impl Into<Doc>) -> &str {
+        self.get(doc).map_or("", |e| e.text.as_str())
     }
 
-    pub fn has(&self, date: NaiveDate) -> bool {
-        self.entries.contains_key(&date)
+    /// The file's text as it is on disk now, which another program may have
+    /// changed since the last rescan.
+    pub fn on_disk(&self, doc: impl Into<Doc>) -> String {
+        read(&self.path(doc)).unwrap_or_default()
     }
 
-    /// Every entry, newest day first.
-    pub fn entries(&self) -> impl Iterator<Item = &Entry> {
-        self.entries.values().rev()
+    pub fn has(&self, doc: impl Into<Doc>) -> bool {
+        self.entries.contains_key(&doc.into())
     }
 
-    /// Days whose entry contains every word of the query, in any case,
-    /// newest first. An empty query matches every entry.
-    pub fn search(&self, query: &str) -> Vec<NaiveDate> {
+    /// Days and notes whose text contains every word of the query, in any
+    /// case, newest first. An empty query matches everything.
+    pub fn find(&self, query: &str) -> Vec<Doc> {
         let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
-        self.entries()
-            .filter(|e| {
+        let mut docs: Vec<Doc> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| {
                 let text = e.text.to_lowercase();
                 words.iter().all(|w| text.contains(w.as_str()))
             })
-            .map(|e| e.date)
-            .collect()
+            .map(|(d, _)| *d)
+            .collect();
+        // Newest first by when they were written; a day counts as its end.
+        docs.sort_by_key(|d| std::cmp::Reverse(sort_time(*d)));
+        docs
+    }
+
+    /// Days whose entry contains every word of the query, newest first.
+    pub fn search(&self, query: &str) -> Vec<NaiveDate> {
+        self.find(query).into_iter().filter_map(|d| if let Doc::Day(d) = d { Some(d) } else { None }).collect()
+    }
+
+    /// Notes whose text contains every word of the query, newest first.
+    pub fn notes(&self, query: &str) -> Vec<NaiveDateTime> {
+        self.find(query).into_iter().filter_map(|d| if let Doc::Note(at) = d { Some(at) } else { None }).collect()
+    }
+
+    /// A name for a note started at `now`: that minute, or the next free one.
+    pub fn new_note(&self, now: NaiveDateTime) -> NaiveDateTime {
+        let mut at = now.with_second(0).and_then(|t| t.with_nanosecond(0)).unwrap_or(now);
+        while self.has(Doc::Note(at)) || self.path(Doc::Note(at)).exists() {
+            at += chrono::Duration::minutes(1);
+        }
+        at
     }
 
     /// Re-reads the folder. Returns the days whose text changed, appeared, or
     /// disappeared, so the window can reload the day it shows.
-    pub fn rescan(&mut self) -> io::Result<Vec<NaiveDate>> {
+    pub fn rescan(&mut self) -> io::Result<Vec<Doc>> {
         let mut found = BTreeMap::new();
-        for item in fs::read_dir(&self.dir)? {
-            let item = item?;
-            let Some(date) = item.file_name().to_str().and_then(parse_file_name) else {
-                continue;
-            };
-            let Ok(meta) = item.metadata() else { continue };
-            if !meta.is_file() {
+        for month in fs::read_dir(&self.dir)? {
+            let month = month?;
+            let Some(name) = month.file_name().to_str().map(str::to_owned) else { continue };
+            if !is_month(&name) || !month.file_type().is_ok_and(|t| t.is_dir()) {
                 continue;
             }
-            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            // Unchanged files keep their cached text, so a rescan only reads
-            // what another tool actually touched.
-            let entry = match self.entries.get(&date) {
-                Some(old) if old.modified == modified => old.clone(),
-                _ => match read(&item.path()) {
-                    Ok(text) => Entry { date, text, modified },
-                    Err(_) => continue,
-                },
-            };
-            found.insert(date, entry);
+            for item in fs::read_dir(month.path())? {
+                let item = item?;
+                let Some(doc) = item.file_name().to_str().and_then(parse_file_name) else {
+                    continue;
+                };
+                // A file in the wrong month would be saved twice: skip it.
+                if doc.date().format("%Y-%m").to_string() != name {
+                    continue;
+                }
+                let Ok(meta) = item.metadata() else { continue };
+                if !meta.is_file() {
+                    continue;
+                }
+                let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                // Unchanged files keep their cached text, so a rescan only
+                // reads what another tool actually touched.
+                let entry = match self.entries.get(&doc) {
+                    Some(old) if old.modified == modified => old.clone(),
+                    _ => match read(&item.path()) {
+                        Ok(text) => Entry { date: doc.date(), text, modified },
+                        Err(_) => continue,
+                    },
+                };
+                found.insert(doc, entry);
+            }
         }
 
-        let mut changed: Vec<NaiveDate> = found
-            .values()
-            .filter(|e| self.entries.get(&e.date).map(|o| &o.text) != Some(&e.text))
-            .map(|e| e.date)
+        let mut changed: Vec<Doc> = found
+            .iter()
+            .filter(|(d, e)| self.entries.get(d).map(|o| &o.text) != Some(&e.text))
+            .map(|(d, _)| *d)
             .collect();
         changed.extend(self.entries.keys().filter(|d| !found.contains_key(d)));
         self.entries = found;
@@ -125,22 +188,25 @@ impl Journal {
     /// Saves a day's text. Writes beside the target and renames over it, so a
     /// crash mid-save never leaves a half-written entry. A day left empty holds
     /// nothing worth keeping, so its file is removed instead.
-    pub fn save(&mut self, date: NaiveDate, text: &str) -> io::Result<()> {
-        let path = self.path(date);
+    pub fn save(&mut self, doc: impl Into<Doc>, text: &str) -> io::Result<()> {
+        let doc = doc.into();
+        let path = self.path(doc);
         if text.trim().is_empty() {
             match fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
             }
-            self.entries.remove(&date);
+            self.entries.remove(&doc);
             return Ok(());
         }
-        if self.text(date) == text && path.exists() {
+        if self.text(doc) == text && path.exists() {
             return Ok(());
         }
 
-        let temp = self.dir.join(format!(".{}.tmp", file_name(date)));
+        let folder = path.parent().unwrap_or(&self.dir).to_owned();
+        fs::create_dir_all(&folder)?;
+        let temp = folder.join(format!(".{}.tmp", file_name(doc)));
         let result = (|| {
             let mut file = fs::File::create(&temp)?;
             file.write_all(text.as_bytes())?;
@@ -153,7 +219,7 @@ impl Journal {
         result?;
 
         let modified = fs::metadata(&path)?.modified().unwrap_or_else(|_| SystemTime::now());
-        self.entries.insert(date, Entry { date, text: text.to_owned(), modified });
+        self.entries.insert(doc, Entry { date: doc.date(), text: text.to_owned(), modified });
         Ok(())
     }
 
@@ -174,30 +240,87 @@ impl Journal {
     /// pass a plain delete so they never fill the real trash.
     pub fn remove_with(
         &mut self,
-        date: NaiveDate,
+        doc: impl Into<Doc>,
         remove: impl FnOnce(&Path) -> io::Result<()>,
     ) -> io::Result<()> {
-        let path = self.path(date);
+        let doc = doc.into();
+        let path = self.path(doc);
         if path.exists() {
             remove(&path)?;
         }
-        self.entries.remove(&date);
+        self.entries.remove(&doc);
         Ok(())
     }
 }
 
-pub fn file_name(date: NaiveDate) -> String {
-    format!("{}.md", date.format("%Y-%m-%d"))
+/// When a file was written, for sorting days and notes together.
+fn sort_time(doc: Doc) -> NaiveDateTime {
+    match doc {
+        Doc::Day(d) => d.and_hms_opt(23, 59, 59).unwrap_or_default(),
+        Doc::Note(at) => at,
+    }
 }
 
-/// Only `YYYY-MM-DD.md` counts as an entry, so nothing else in the folder is
-/// touched and names can't reach outside it.
-pub fn parse_file_name(name: &str) -> Option<NaiveDate> {
-    let stem = name.strip_suffix(".md")?;
-    if stem.len() != 10 {
-        return None;
+pub fn file_name(doc: impl Into<Doc>) -> String {
+    match doc.into() {
+        Doc::Day(d) => format!("J_{}.md", d.format("%Y-%m-%d")),
+        Doc::Note(at) => format!("N_{}.md", at.format("%Y-%m-%d_%H%M")),
     }
-    NaiveDate::parse_from_str(stem, "%Y-%m-%d").ok()
+}
+
+/// Only `J_YYYY-MM-DD.md` and `N_YYYY-MM-DD_HHMM.md` count, so nothing else
+/// in the folder is touched and names can't reach outside it.
+pub fn parse_file_name(name: &str) -> Option<Doc> {
+    let stem = name.strip_suffix(".md")?;
+    if let Some(day) = stem.strip_prefix("J_") {
+        return (day.len() == 10).then(|| NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()).flatten().map(Doc::Day);
+    }
+    let note = stem.strip_prefix("N_")?;
+    (note.len() == 15).then(|| NaiveDateTime::parse_from_str(note, "%Y-%m-%d_%H%M").ok()).flatten().map(Doc::Note)
+}
+
+fn is_month(name: &str) -> bool {
+    name.len() == 7 && NaiveDate::parse_from_str(&format!("{name}-01"), "%Y-%m-%d").is_ok()
+}
+
+/// Moves files from the old flat layout into month folders: days
+/// (`YYYY-MM-DD.md`) and the first Jot's notes (`YYYY-MM-DD-HHMMSS.md`).
+/// Two notes from one minute take the next free one; a day already in its
+/// folder gets the old file's text added below its own.
+fn migrate(dir: &Path) -> io::Result<()> {
+    for item in fs::read_dir(dir)? {
+        let item = item?;
+        let Some(name) = item.file_name().to_str().map(str::to_owned) else { continue };
+        let Some(stem) = name.strip_suffix(".md") else { continue };
+        let doc = match stem.len() {
+            10 => NaiveDate::parse_from_str(stem, "%Y-%m-%d").ok().map(Doc::Day),
+            17 => NaiveDateTime::parse_from_str(stem, "%Y-%m-%d-%H%M%S").ok().map(|t| Doc::Note(t.with_second(0).unwrap_or(t))),
+            _ => None,
+        };
+        let Some(mut doc) = doc else { continue };
+        if !item.file_type()?.is_file() {
+            continue;
+        }
+        let folder = dir.join(doc.date().format("%Y-%m").to_string());
+        fs::create_dir_all(&folder)?;
+        while let Doc::Note(at) = doc {
+            if !folder.join(file_name(doc)).exists() || at.date() != (at + chrono::Duration::minutes(1)).date() {
+                break;
+            }
+            doc = Doc::Note(at + chrono::Duration::minutes(1));
+        }
+        let target = folder.join(file_name(doc));
+        if target.exists() {
+            let (old, new) = (read(&item.path())?, read(&target)?);
+            if old.trim() != new.trim() && !new.contains(old.trim()) {
+                fs::write(&target, format!("{}\n\n{}", new.trim_end(), old))?;
+            }
+            fs::remove_file(item.path())?;
+        } else {
+            fs::rename(item.path(), target)?;
+        }
+    }
+    Ok(())
 }
 
 /// Accepts `YYYY-MM-DD`, `YYYY-MM-DD.md`, `today`, and `yesterday`.
@@ -249,17 +372,37 @@ mod tests {
         NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
     }
 
+    fn at(s: &str) -> NaiveDateTime {
+        NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap()
+    }
+
     #[test]
-    fn creates_the_folder_and_ignores_other_files() {
+    fn moves_the_flat_layout_into_month_folders() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("deep/journal");
-        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(dir.join("2026-11")).unwrap();
         fs::write(dir.join("2026-11-30.md"), "Hello").unwrap();
         fs::write(dir.join("2026-11-29-210123.md"), "old note").unwrap();
         fs::write(dir.join("notes.txt"), "x").unwrap();
+        // Already taken in the new layout: both texts are kept.
+        fs::write(dir.join("2026-11-28.md"), "flat").unwrap();
+        fs::write(dir.join("2026-11/J_2026-11-28.md"), "foldered").unwrap();
+        // Two old notes from the same minute both survive.
+        fs::write(dir.join("2026-11-29-210145.md"), "same minute").unwrap();
+        // Wrong month folder or unknown names are not entries.
+        fs::create_dir_all(dir.join("2026-12")).unwrap();
+        fs::write(dir.join("2026-12/J_2026-11-01.md"), "misplaced").unwrap();
+        fs::write(dir.join("2026-12/todo.md"), "x").unwrap();
+
         let journal = Journal::open(&dir).unwrap();
-        assert_eq!(journal.len(), 1);
-        assert_eq!(journal.text(day("2026-11-30")), "Hello");
+        assert_eq!(journal.len(), 2);
+        assert_eq!(fs::read_to_string(dir.join("2026-11/J_2026-11-30.md")).unwrap(), "Hello");
+        assert_eq!(journal.text(day("2026-11-28")), "foldered\n\nflat");
+        assert!(!dir.join("2026-11-28.md").exists() && dir.join("notes.txt").exists());
+        assert_eq!(journal.notes(""), vec![at("2026-11-29 21:02"), at("2026-11-29 21:01")]);
+        let texts: Vec<&str> = journal.notes("").into_iter().map(|t| journal.text(Doc::Note(t))).collect();
+        assert!(texts.contains(&"old note") && texts.contains(&"same minute"));
+        assert!(!journal.has(day("2026-11-01")));
     }
 
     #[test]
@@ -268,11 +411,34 @@ mod tests {
         let mut journal = Journal::open(tmp.path()).unwrap();
         let d = day("2026-11-30");
         journal.save(d, "# Monday\nwrote things").unwrap();
-        assert_eq!(fs::read_to_string(tmp.path().join("2026-11-30.md")).unwrap(), "# Monday\nwrote things");
-        assert!(fs::read_dir(tmp.path()).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
+        let file = tmp.path().join("2026-11/J_2026-11-30.md");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "# Monday\nwrote things");
+        assert!(fs::read_dir(tmp.path().join("2026-11")).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
         journal.save(d, "  \n").unwrap();
-        assert!(!tmp.path().join("2026-11-30.md").exists());
+        assert!(!file.exists());
         assert!(!journal.has(d));
+    }
+
+    #[test]
+    fn notes_live_beside_days_and_never_share_a_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut journal = Journal::open(tmp.path()).unwrap();
+        let first = journal.new_note(at("2026-12-02 14:30") + chrono::Duration::seconds(42));
+        assert_eq!(first, at("2026-12-02 14:30"));
+        journal.save(Doc::Note(first), "# Groceries\nmilk").unwrap();
+        assert!(tmp.path().join("2026-12/N_2026-12-02_1430.md").exists());
+        let second = journal.new_note(at("2026-12-02 14:30"));
+        assert_eq!(second, at("2026-12-02 14:31"));
+        journal.save(Doc::Note(second), "Book ideas: milk carton poetry").unwrap();
+        journal.save(day("2026-12-02"), "A day with milk").unwrap();
+        journal.save(day("2026-12-01"), "Yesterday").unwrap();
+
+        assert_eq!(journal.len(), 2);
+        assert_eq!(journal.notes(""), vec![second, first]);
+        assert_eq!(journal.search("milk"), vec![day("2026-12-02")]);
+        // Together, newest first: a day counts as written by its end.
+        assert_eq!(journal.find("milk"), vec![Doc::Day(day("2026-12-02")), Doc::Note(second), Doc::Note(first)]);
+        assert_eq!(Journal::open(tmp.path()).unwrap().notes("groceries"), vec![first]);
     }
 
     #[test]
@@ -305,14 +471,15 @@ mod tests {
         assert!(journal.rescan().unwrap().is_empty());
         // Another tool rewrites the file (a later mtime than our save).
         std::thread::sleep(std::time::Duration::from_millis(20));
-        fs::write(tmp.path().join("2026-11-30.md"), "after").unwrap();
-        fs::write(tmp.path().join("2026-11-29.md"), "new").unwrap();
+        let month = tmp.path().join("2026-11");
+        fs::write(month.join("J_2026-11-30.md"), "after").unwrap();
+        fs::write(month.join("J_2026-11-29.md"), "new").unwrap();
         let mut changed = journal.rescan().unwrap();
         changed.sort();
-        assert_eq!(changed, vec![day("2026-11-29"), day("2026-11-30")]);
+        assert_eq!(changed, vec![Doc::Day(day("2026-11-29")), Doc::Day(day("2026-11-30"))]);
         assert_eq!(journal.text(day("2026-11-30")), "after");
-        fs::remove_file(tmp.path().join("2026-11-29.md")).unwrap();
-        assert_eq!(journal.rescan().unwrap(), vec![day("2026-11-29")]);
+        fs::remove_file(month.join("J_2026-11-29.md")).unwrap();
+        assert_eq!(journal.rescan().unwrap(), vec![Doc::Day(day("2026-11-29"))]);
     }
 
     #[test]
@@ -323,7 +490,7 @@ mod tests {
         journal.save(d, "x").unwrap();
         journal.remove_with(d, |p| fs::remove_file(p)).unwrap();
         assert!(!journal.has(d));
-        assert!(!tmp.path().join("2026-11-30.md").exists());
+        assert!(!tmp.path().join("2026-11/J_2026-11-30.md").exists());
     }
 
     #[test]
@@ -334,6 +501,10 @@ mod tests {
         assert_eq!(parse_day("2026-01-02.md", today), Some(day("2026-01-02")));
         assert_eq!(parse_day("../x", today), None);
         assert_eq!(parse_file_name("2026-11-29-210123.md"), None);
+        assert_eq!(parse_file_name("2026-11-29.md"), None);
+        assert_eq!(parse_file_name("J_2026-11-29.md"), Some(Doc::Day(day("2026-11-29"))));
+        assert_eq!(parse_file_name("N_2026-11-29_0905.md"), Some(Doc::Note(at("2026-11-29 09:05"))));
+        assert_eq!(parse_file_name("N_2026-11-29_2561.md"), None);
         assert_eq!(title("\n\n## Plans\nmore"), "Plans");
         assert_eq!(title("- [ ] call mum"), "call mum");
         assert_eq!(title("  \n"), "");

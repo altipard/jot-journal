@@ -2,10 +2,11 @@
 //! on the right, all driven from the keyboard.
 
 use crate::i18n::I18n;
-use crate::journal::{self, Journal};
+use crate::journal::{self, Doc, Journal};
 use crate::markdown::{self, BOLD, BOLD_ITALIC, ITALIC};
+use crate::sync::{self, Repo, Service};
 use crate::theme::{Colors, Theme};
-use chrono::{Datelike, Duration as Days, Local, NaiveDate};
+use chrono::{Datelike, Duration as Days, Local, NaiveDate, NaiveDateTime};
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, Event, FontData, FontDefinitions, FontFamily, FontId, Frame, Id, Key,
     Layout, Margin, Modifiers, RichText, Sense, Stroke, TextStyle, Vec2,
@@ -13,17 +14,45 @@ use eframe::egui::{
     text_edit::TextEditState,
 };
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 const SAVE_AFTER: Duration = Duration::from_millis(600);
 const BODY: f32 = 16.0;
+/// Syncs once typing has rested this long, and at least this often.
+const SYNC_IDLE: Duration = Duration::from_secs(10);
+const SYNC_EVERY: Duration = Duration::from_secs(300);
+const LANGUAGES: &[(&str, &str)] = &[("en", "English"), ("de", "Deutsch"), ("da", "Dansk")];
 
 /// A deleted entry kept for a while so the toast can bring it back.
 struct Deleted {
-    date: NaiveDate,
+    doc: Doc,
     text: String,
     at: Instant,
+}
+
+/// What a background git run hands back.
+enum Done {
+    Synced,
+    Connected(String),
+    Disconnected,
+    Repos(Service, Vec<Repo>),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Source {
+    Service(Service),
+    Url,
+}
+
+/// The settings dialog's own state, kept while it is closed.
+struct Settings {
+    open: bool,
+    source: Source,
+    filter: String,
+    url: String,
+    repos: Option<(Service, Vec<Repo>)>,
+    public: Option<Repo>,
 }
 
 pub struct JotApp {
@@ -33,7 +62,11 @@ pub struct JotApp {
     i18n: I18n,
     today: NaiveDate,
     day: NaiveDate,
+    /// The note in the editor; None shows `day` from the journal.
+    note: Option<NaiveDateTime>,
     buffer: String,
+    /// The text the buffer started from, to tell edits made on disk since.
+    base: String,
     dirty: bool,
     last_edit: Instant,
     error: Option<String>,
@@ -48,6 +81,15 @@ pub struct JotApp {
     title: String,
     editor_id: Id,
     search_id: Id,
+    settings: Settings,
+    /// The repository the folder syncs with, if any.
+    remote: Option<String>,
+    /// One git run at a time, with what to show while it runs.
+    job: Option<(&'static str, mpsc::Receiver<Result<Done, String>>)>,
+    last_sync: Option<Instant>,
+    synced_at: Option<chrono::DateTime<Local>>,
+    unsynced: bool,
+    sync_error: Option<String>,
     /// How deleted entries leave the folder: the trash, or a plain delete in
     /// tests so they never fill the real trash.
     remove: fn(&std::path::Path) -> std::io::Result<()>,
@@ -62,7 +104,9 @@ impl JotApp {
             Err(e) => (None, Some(format!("{}: {e}", dir.display()))),
         };
         let day = start.and_then(|s| journal::parse_day(s, today)).unwrap_or(today);
+        let base = journal.as_ref().map(|j| j.text(day).to_owned()).unwrap_or_default();
         let mut app = Self {
+            base,
             buffer: journal.as_ref().map(|j| j.text(day).to_owned()).unwrap_or_default(),
             journal,
             dir,
@@ -70,6 +114,7 @@ impl JotApp {
             i18n: I18n::new(None),
             today,
             day,
+            note: None,
             dirty: false,
             last_edit: Instant::now(),
             error,
@@ -84,8 +129,16 @@ impl JotApp {
             title: String::new(),
             editor_id: Id::unique("jot-editor"),
             search_id: Id::unique("jot-search"),
+            settings: Settings { open: false, source: Source::Service(Service::GitHub), filter: String::new(), url: String::new(), repos: None, public: None },
+            remote: None,
+            job: None,
+            last_sync: None,
+            synced_at: None,
+            unsynced: false,
+            sync_error: None,
             remove: |path| trash::delete(path).map_err(std::io::Error::other),
         };
+        app.remote = sync::origin(&app.dir);
         if let Some(error) = app.error.take() {
             app.error = Some(app.i18n.tr("Can't open the journal folder %1").replace("%1", &error));
         }
@@ -109,81 +162,141 @@ impl JotApp {
         if !self.dirty {
             return;
         }
+        let doc = self.doc();
         let Some(journal) = self.journal.as_mut() else { return };
-        match journal.save(self.day, &self.buffer) {
+        // Changed on disk since it was opened (another computer's sync, another
+        // editor): keep both sides' lines rather than writing over theirs.
+        let disk = journal.on_disk(doc);
+        if disk != self.base
+            && let Some(merged) = sync::merge_text(&self.buffer, &self.base, &disk)
+        {
+            self.buffer = merged;
+        }
+        match journal.save(doc, &self.buffer) {
             Ok(()) => {
+                self.base = self.buffer.clone();
                 self.dirty = false;
+                self.unsynced = true;
                 self.error = None;
             }
             Err(e) => {
                 self.error = Some(
-                    self.i18n.tr("Couldn't save %1: %2").replace("%1", &journal.path(self.day).display().to_string()).replace("%2", &e.to_string()),
+                    self.i18n.tr("Couldn't save %1: %2").replace("%1", &journal.path(doc).display().to_string()).replace("%2", &e.to_string()),
                 );
             }
         }
     }
 
-    /// Shows another day, saving the current one first.
-    fn go_to(&mut self, ctx: &egui::Context, date: NaiveDate) {
-        if date == self.day {
-            return;
+    /// What the editor shows: the day, or the open note.
+    fn doc(&self) -> Doc {
+        self.note.map_or(Doc::Day(self.day), Doc::Note)
+    }
+
+    /// Shows a day or a note, saving what was open first.
+    fn open(&mut self, ctx: &egui::Context, doc: Doc) {
+        if doc != self.doc() {
+            self.save();
+            self.load(ctx, doc);
         }
-        self.save();
-        self.day = date;
-        self.buffer = self.journal.as_ref().map(|j| j.text(date).to_owned()).unwrap_or_default();
+    }
+
+    fn load(&mut self, ctx: &egui::Context, doc: Doc) {
+        match doc {
+            Doc::Day(date) => {
+                self.day = date;
+                self.note = None;
+                self.month = first_of_month(date);
+            }
+            Doc::Note(at) => self.note = Some(at),
+        }
+        self.buffer = self.journal.as_ref().map(|j| j.text(doc).to_owned()).unwrap_or_default();
+        self.base = self.buffer.clone();
         self.dirty = false;
-        self.month = first_of_month(date);
         self.reveal = true;
         self.place_cursor(ctx, usize::MAX);
     }
 
-    /// Moves to the next day with an entry in the list's order: up is newer.
+    /// Starts an empty note; like an empty day, it has no file until typed in.
+    fn new_note(&mut self, ctx: &egui::Context) {
+        let Some(at) = self.journal.as_ref().map(|j| j.new_note(Local::now().naive_local())) else { return };
+        self.open(ctx, Doc::Note(at));
+        self.search.clear();
+        ctx.memory_mut(|m| m.request_focus(self.editor_id));
+    }
+
+    /// The notes tab: the newest note, or a new one when there is none.
+    fn show_notes(&mut self, ctx: &egui::Context) {
+        if self.note.is_some() {
+            return;
+        }
+        match self.journal.as_ref().and_then(|j| j.notes("").first().copied()) {
+            Some(at) => self.open(ctx, Doc::Note(at)),
+            None => self.new_note(ctx),
+        }
+    }
+
+    /// Shows another day, saving what was open first.
+    fn go_to(&mut self, ctx: &egui::Context, date: NaiveDate) {
+        self.open(ctx, Doc::Day(date));
+    }
+
+    /// Moves to the next row of the list: up is newer.
     fn step_entry(&mut self, ctx: &egui::Context, up: bool) {
-        let list = self.visible_days();
+        let list = self.visible_docs();
         if list.is_empty() {
             return;
         }
-        let index = list.iter().position(|d| *d == self.day);
-        let next = match index {
+        let current = self.doc();
+        let next = match list.iter().position(|d| *d == current) {
             Some(i) if up => i.saturating_sub(1),
             Some(i) => (i + 1).min(list.len() - 1),
-            // Not in the list: pick the nearest in the direction asked.
-            None => list.iter().position(|d| if up { *d > self.day } else { *d < self.day }).map_or(0, |i| {
-                if up { list.iter().rposition(|d| *d > self.day).unwrap_or(i) } else { i }
-            }),
+            // Not in the list (a day without an entry): the nearest that way.
+            None => {
+                let older = list.iter().position(|d| d.date() < current.date()).unwrap_or(list.len());
+                if up { older.saturating_sub(1) } else { older.min(list.len() - 1) }
+            }
         };
-        self.go_to(ctx, list[next]);
+        self.open(ctx, list[next]);
     }
 
-    /// The days the list shows: search results, or every entry plus today.
-    fn visible_days(&self) -> Vec<NaiveDate> {
+    /// What the list shows: search results across days and notes, or else
+    /// the days with today, or the notes with the one being written.
+    fn visible_docs(&self) -> Vec<Doc> {
         let Some(journal) = self.journal.as_ref() else { return vec![] };
-        let mut days = journal.search(&self.search);
-        if self.search.trim().is_empty() && !days.contains(&self.today) {
-            let at = days.iter().position(|d| *d < self.today).unwrap_or(days.len());
-            days.insert(at, self.today);
+        if !self.search.trim().is_empty() {
+            return journal.find(&self.search);
         }
-        days
+        let (mut docs, extra): (Vec<Doc>, Doc) = match self.note {
+            None => (journal.search("").into_iter().map(Doc::Day).collect(), Doc::Day(self.today)),
+            Some(at) => (journal.notes("").into_iter().map(Doc::Note).collect(), Doc::Note(at)),
+        };
+        if !docs.contains(&extra) {
+            let at = docs.iter().position(|d| *d < extra).unwrap_or(docs.len());
+            docs.insert(at, extra);
+        }
+        docs
     }
 
-    fn delete(&mut self, ctx: &egui::Context, date: NaiveDate) {
-        if date == self.day {
+    fn delete(&mut self, ctx: &egui::Context, doc: Doc) {
+        if doc == self.doc() {
             self.save();
         }
         let Some(journal) = self.journal.as_mut() else { return };
-        let text = journal.text(date).to_owned();
+        let text = journal.text(doc).to_owned();
         if text.is_empty() {
             return;
         }
-        if let Err(e) = journal.remove_with(date, self.remove) {
+        if let Err(e) = journal.remove_with(doc, self.remove) {
             self.error = Some(
-                self.i18n.tr("Couldn't move %1 to the trash: %2").replace("%1", &journal.path(date).display().to_string()).replace("%2", &e.to_string()),
+                self.i18n.tr("Couldn't move %1 to the trash: %2").replace("%1", &journal.path(doc).display().to_string()).replace("%2", &e.to_string()),
             );
             return;
         }
-        self.deleted = Some(Deleted { date, text, at: Instant::now() });
-        if date == self.day {
+        self.deleted = Some(Deleted { doc, text, at: Instant::now() });
+        self.unsynced = true;
+        if doc == self.doc() {
             self.buffer.clear();
+            self.base.clear();
             self.dirty = false;
             self.place_cursor(ctx, 0);
         }
@@ -191,16 +304,15 @@ impl JotApp {
 
     fn undo_delete(&mut self, ctx: &egui::Context) {
         let Some(deleted) = self.deleted.take() else { return };
-        if let Some(journal) = self.journal.as_mut() {
-            if let Err(e) = journal.save(deleted.date, &deleted.text) {
-                self.error = Some(e.to_string());
-                return;
-            }
+        if let Some(journal) = self.journal.as_mut()
+            && let Err(e) = journal.save(deleted.doc, &deleted.text)
+        {
+            self.error = Some(e.to_string());
+            return;
         }
-        if deleted.date == self.day {
-            self.day = deleted.date.pred_opt().unwrap_or(deleted.date);
-        }
-        self.go_to(ctx, deleted.date);
+        self.unsynced = true;
+        self.save();
+        self.load(ctx, deleted.doc);
     }
 
     /// Puts the editor's cursor at a character index (clamped to the end).
@@ -213,6 +325,94 @@ impl JotApp {
 
     fn cursor(&self, ctx: &egui::Context) -> Option<usize> {
         TextEditState::load(ctx, self.editor_id)?.cursor.char_range().map(|r| r.primary.index.0)
+    }
+
+    // ---- Sync ------------------------------------------------------------
+
+    /// Runs git work on a thread so the window never waits on the network.
+    fn start(&mut self, label: &'static str, work: impl FnOnce(PathBuf) -> Result<Done, String> + Send + 'static) {
+        if self.job.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let dir = self.dir.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(work(dir));
+        });
+        self.job = Some((label, rx));
+    }
+
+    fn sync_now(&mut self) {
+        if self.remote.is_none() || self.job.is_some() {
+            return;
+        }
+        self.save();
+        self.unsynced = false;
+        self.last_sync = Some(Instant::now());
+        self.start("Syncing…", |dir| sync::sync(&dir).map(|()| Done::Synced));
+    }
+
+    fn connect(&mut self, url: String, helper: Option<String>) {
+        self.save();
+        self.settings.public = None;
+        self.start("Connecting…", move |dir| sync::connect(&dir, &url, helper.as_deref()).map(|()| Done::Connected(url)));
+    }
+
+    fn finish_job(&mut self) {
+        let Some((_, rx)) = &self.job else { return };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Err("git stopped unexpectedly".into()),
+        };
+        self.job = None;
+        match result {
+            Ok(Done::Synced) => {
+                self.sync_error = None;
+                self.synced_at = Some(Local::now());
+            }
+            Ok(Done::Connected(url)) => {
+                self.sync_error = None;
+                self.remote = Some(url);
+                self.unsynced = false;
+                self.last_sync = Some(Instant::now());
+                self.synced_at = Some(Local::now());
+            }
+            Ok(Done::Disconnected) => {
+                self.sync_error = None;
+                self.remote = None;
+                self.synced_at = None;
+            }
+            Ok(Done::Repos(service, repos)) => {
+                self.sync_error = None;
+                self.settings.repos = Some((service, repos));
+            }
+            Err(e) => {
+                self.sync_error = Some(e);
+                // Changes stay pending, so a failed run is retried.
+                if self.remote.is_some() {
+                    self.unsynced = true;
+                }
+            }
+        }
+    }
+
+    /// Syncs at start, after typing rests, and every few minutes.
+    fn auto_sync(&mut self) {
+        if self.remote.is_none() || self.job.is_some() || self.dirty {
+            return;
+        }
+        let due = match self.last_sync {
+            None => true,
+            // After a failure, only the slow beat retries: no git storm.
+            Some(at) => {
+                (self.unsynced && self.sync_error.is_none() && at.elapsed() >= SYNC_IDLE && self.last_edit.elapsed() >= SYNC_IDLE)
+                    || at.elapsed() >= SYNC_EVERY
+            }
+        };
+        if due {
+            self.sync_now();
+        }
     }
 
     /// Background work each frame: follow the theme, language, date, and the
@@ -229,23 +429,32 @@ impl JotApp {
         let today = Local::now().date_naive();
         if today != self.today {
             // Past midnight: an empty "today" moves on to the new day.
-            if self.day == self.today && self.buffer.trim().is_empty() {
+            let empty = match self.note {
+                None => self.buffer.trim().is_empty(),
+                Some(_) => !self.journal.as_ref().is_some_and(|j| j.has(self.day)),
+            };
+            if self.day == self.today && empty {
                 self.day = today;
                 self.month = first_of_month(today);
             }
             self.today = today;
         }
 
-        if self.dirty && self.last_edit.elapsed() >= SAVE_AFTER {
+        self.finish_job();
+        // No writes while git merges the folder.
+        if self.dirty && self.last_edit.elapsed() >= SAVE_AFTER && self.job.is_none() {
             self.save();
         }
+        self.auto_sync();
         if self.last_scan.elapsed() >= Duration::from_secs(1) {
             self.last_scan = Instant::now();
             if let Some(journal) = self.journal.as_mut() {
-                // Unsaved typing wins over the disk; it is written at the next pause.
-                let reload = journal.rescan().is_ok_and(|changed| changed.contains(&self.day)) && !self.dirty;
+                // Unsaved typing stays; save() merges it with the disk's text.
+                let doc = self.note.map_or(Doc::Day(self.day), Doc::Note);
+                let reload = journal.rescan().is_ok_and(|changed| changed.contains(&doc)) && !self.dirty;
                 if reload {
-                    self.buffer = journal.text(self.day).to_owned();
+                    self.buffer = journal.text(doc).to_owned();
+                    self.base = self.buffer.clone();
                     let cursor = self.cursor(ctx);
                     self.place_cursor(ctx, cursor.unwrap_or(usize::MAX));
                 }
@@ -256,6 +465,7 @@ impl JotApp {
         }
 
         let title = match journal::title(&self.buffer) {
+            t if t.is_empty() && self.note.is_some() => format!("{} — Jot", self.i18n.tr("New note")),
             t if t.is_empty() => format!("{} — Jot", self.i18n.day_name(self.day, self.today)),
             t => format!("{t} — Jot"),
         };
@@ -266,7 +476,8 @@ impl JotApp {
         if ctx.input(|i| i.viewport().close_requested()) {
             self.save();
         }
-        ctx.request_repaint_after(if self.dirty { Duration::from_millis(200) } else { Duration::from_secs(1) });
+        let busy = self.dirty || self.job.is_some();
+        ctx.request_repaint_after(if busy { Duration::from_millis(200) } else { Duration::from_secs(1) });
     }
 
     // ---- Keyboard --------------------------------------------------------
@@ -283,6 +494,16 @@ impl JotApp {
         if pressed(cmd, Key::Q) {
             self.save();
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if pressed(cmd, Key::Comma) {
+            self.settings.open = !self.settings.open;
+        }
+        // The dialog has text fields of its own: no journal keys behind it.
+        if self.settings.open {
+            return;
+        }
+        if pressed(cmd, Key::N) {
+            self.new_note(ctx);
         }
         if pressed(cmd, Key::F) {
             ctx.memory_mut(|m| m.request_focus(self.search_id));
@@ -306,7 +527,7 @@ impl JotApp {
             self.step_entry(ctx, false);
         }
         if pressed(cmd, Key::Delete) {
-            self.delete(ctx, self.day);
+            self.delete(ctx, self.doc());
         }
 
         if editing && pressed(cmd, Key::Enter) {
@@ -320,8 +541,8 @@ impl JotApp {
             }
         }
         if searching && (pressed(Modifiers::NONE, Key::Enter) || pressed(Modifiers::NONE, Key::ArrowDown)) {
-            if let Some(first) = self.visible_days().first().copied() {
-                self.go_to(ctx, first);
+            if let Some(first) = self.visible_docs().first().copied() {
+                self.open(ctx, first);
             }
             ctx.memory_mut(|m| m.request_focus(self.editor_id));
         }
@@ -357,7 +578,7 @@ impl JotApp {
             ctx.memory_mut(|m| m.request_focus(self.editor_id));
         }
         if pressed(Key::Delete) {
-            self.delete(ctx, self.day);
+            self.delete(ctx, self.doc());
         }
         if pressed(Key::U) || ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Z)) {
             self.undo_delete(ctx);
@@ -423,23 +644,42 @@ impl JotApp {
         let c = self.theme.colors.clone();
         let ctx = ui.ctx().clone();
 
+        // Journal or notes: which one is open decides the tab.
+        let notes = self.note.is_some();
+        ui.horizontal(|ui| {
+            if ui.selectable_label(!notes, self.i18n.tr("Journal")).clicked() && notes {
+                self.go_to(&ctx, self.day);
+            }
+            if ui.selectable_label(notes, self.i18n.tr("Notes")).clicked() && !notes {
+                self.show_notes(&ctx);
+            }
+        });
+        ui.add_space(10.0);
+
         let search = egui::TextEdit::singleline(&mut self.search)
             .id(self.search_id)
             .hint_text(self.i18n.tr("Search"))
             .desired_width(f32::INFINITY)
             .margin(Margin::symmetric(10, 8));
         ui.add(search);
+        if notes {
+            ui.add_space(8.0);
+            let button = egui::Button::new(format!("+  {}", self.i18n.tr("New note"))).min_size(Vec2::new(ui.available_width(), 32.0));
+            if ui.add(button).on_hover_text("Ctrl+N").clicked() {
+                self.new_note(&ctx);
+            }
+        }
         ui.add_space(14.0);
 
-        if self.search.trim().is_empty() {
+        if self.search.trim().is_empty() && self.note.is_none() {
             self.calendar(ui, &ctx);
             ui.add_space(14.0);
             ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, c.muted.gamma_multiply(0.6)));
             ui.add_space(10.0);
         }
 
-        let days = self.visible_days();
-        if days.is_empty() {
+        let docs = self.visible_docs();
+        if docs.is_empty() {
             ui.add_space(20.0);
             ui.vertical_centered(|ui| ui.label(RichText::new(self.i18n.tr("No matching entries")).color(c.dim)));
             return;
@@ -447,23 +687,24 @@ impl JotApp {
 
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             let mut month = None;
-            for date in days {
-                let first = first_of_month(date);
+            for doc in docs {
+                let first = first_of_month(doc.date());
                 if month != Some(first) {
                     month = Some(first);
                     ui.add_space(6.0);
-                    ui.label(RichText::new(self.i18n.date(date, "%B %Y").to_uppercase()).size(11.0).color(c.dim));
+                    ui.label(RichText::new(self.i18n.date(doc.date(), "%B %Y").to_uppercase()).size(11.0).color(c.dim));
                     ui.add_space(4.0);
                 }
-                self.day_row(ui, &ctx, date);
+                self.row(ui, &ctx, doc);
             }
         });
     }
 
-    fn day_row(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, date: NaiveDate) {
+    fn row(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, doc: Doc) {
         let c = self.theme.colors.clone();
-        let selected = date == self.day;
-        let text = if selected { self.buffer.clone() } else { self.journal.as_ref().map(|j| j.text(date).to_owned()).unwrap_or_default() };
+        let selected = doc == self.doc();
+        let date = doc.date();
+        let text = if selected { self.buffer.clone() } else { self.journal.as_ref().map(|j| j.text(doc).to_owned()).unwrap_or_default() };
         let title = journal::title(&text);
         let has_entry = !text.trim().is_empty();
 
@@ -482,33 +723,45 @@ impl JotApp {
             painter.rect_filled(rect, radius, c.raised);
         }
 
-        let label = if date == self.today {
+        let day = if date == self.today {
             self.i18n.tr("Today")
         } else if Some(date) == self.today.pred_opt() {
             self.i18n.tr("Yesterday")
         } else {
             self.i18n.date(date, "%a %-d")
         };
+        // A day leads with its date, a note with its title.
+        let (label, label_color, preview, preview_color) = match doc {
+            Doc::Day(_) => {
+                let color = if date == self.today { c.accent } else { c.strong };
+                let (preview, dim) = if has_entry { (title, c.text) } else { (self.i18n.tr("Nothing written yet"), c.dim) };
+                (day, color, preview, dim)
+            }
+            Doc::Note(at) => {
+                let name = if title.is_empty() { self.i18n.tr("New note") } else { title };
+                (name, c.strong, format!("{} · {day}, {}", self.i18n.tr("Note"), at.format("%H:%M")), c.dim)
+            }
+        };
         let bold = FontId::new(14.0, FontFamily::Name(BOLD.into()));
-        painter.text(rect.min + Vec2::new(14.0, 9.0), Align2::LEFT_TOP, &label, bold, if date == self.today { c.accent } else { c.strong });
-        let preview = if has_entry { title } else { self.i18n.tr("Nothing written yet") };
+        let label = elide(ui, &label, bold.clone(), width - 28.0);
+        painter.text(rect.min + Vec2::new(14.0, 9.0), Align2::LEFT_TOP, &label, bold, label_color);
         let preview = elide(ui, &preview, FontId::proportional(13.0), width - 28.0);
-        painter.text(rect.min + Vec2::new(14.0, 29.0), Align2::LEFT_TOP, preview, FontId::proportional(13.0), if has_entry { c.text } else { c.dim });
+        painter.text(rect.min + Vec2::new(14.0, 29.0), Align2::LEFT_TOP, preview, FontId::proportional(13.0), preview_color);
 
         if response.clicked() {
-            self.go_to(ctx, date);
+            self.open(ctx, doc);
             ctx.memory_mut(|m| m.request_focus(self.editor_id));
         }
         response.context_menu(|ui| {
             ui.set_min_width(180.0);
             if ui.button(self.i18n.tr("Open")).clicked() {
-                self.go_to(ctx, date);
+                self.open(ctx, doc);
                 ctx.memory_mut(|m| m.request_focus(self.editor_id));
                 ui.close();
             }
             let trash = ui.add_enabled(has_entry, egui::Button::new(RichText::new(self.i18n.tr("Move to trash")).color(c.red)));
             if trash.clicked() {
-                self.delete(ctx, date);
+                self.delete(ctx, doc);
                 ui.close();
             }
         });
@@ -560,7 +813,7 @@ impl JotApp {
                     if date.month() != self.month.month() {
                         continue;
                     }
-                    let has = self.journal.as_ref().is_some_and(|j| j.has(date)) || (date == self.day && !self.buffer.trim().is_empty());
+                    let has = self.journal.as_ref().is_some_and(|j| j.has(date)) || (self.doc() == Doc::Day(date) && !self.buffer.trim().is_empty());
                     let selected = date == self.day;
                     let inner = rect.shrink2(Vec2::new(3.0, 2.0));
                     let painter = ui.painter();
@@ -586,7 +839,7 @@ impl JotApp {
                     if has {
                         response.context_menu(|ui| {
                             if ui.button(RichText::new(self.i18n.tr("Move to trash")).color(c.red)).clicked() {
-                                self.delete(ctx, date);
+                                self.delete(ctx, Doc::Day(date));
                                 ui.close();
                             }
                         });
@@ -610,16 +863,30 @@ impl JotApp {
         // Header: the day, with day-by-day navigation.
         Frame::new().inner_margin(Margin { left: 36, right: 24, top: 24, bottom: 6 }).show(ui, |ui| {
             ui.horizontal(|ui| {
+                let date = self.doc().date();
                 ui.vertical(|ui| {
-                    let heading = self.i18n.day_name(self.day, self.today);
-                    ui.label(RichText::new(heading).size(26.0).family(FontFamily::Name(BOLD.into())).color(c.strong));
-                    let year = if self.day.year() == self.today.year() { "%A, %B %-d" } else { "%A, %B %-d, %Y" };
-                    let full = self.i18n.date(self.day, year);
-                    if full != self.i18n.day_name(self.day, self.today) {
+                    let heading = match self.note {
+                        Some(_) => self.i18n.tr("Note"),
+                        None => self.i18n.day_name(date, self.today),
+                    };
+                    ui.label(RichText::new(&heading).size(26.0).family(FontFamily::Name(BOLD.into())).color(c.strong));
+                    let year = if date.year() == self.today.year() { "%A, %B %-d" } else { "%A, %B %-d, %Y" };
+                    let mut full = self.i18n.date(date, year);
+                    if let Some(at) = self.note {
+                        full = format!("{full}, {}", at.format("%H:%M"));
+                    }
+                    if full != heading {
                         ui.label(RichText::new(full).size(13.0).color(c.dim));
                     }
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button(self.i18n.tr("Settings")).on_hover_text("Ctrl+,").clicked() {
+                        self.settings.open = true;
+                    }
+                    ui.add_space(12.0);
+                    if self.note.is_some() {
+                        return;
+                    }
                     if ui.button("›").on_hover_text(format!("{}  (Alt+→)", self.i18n.tr("Next day"))).clicked() {
                         self.go_to(&ctx, self.day + Days::days(1));
                     }
@@ -650,6 +917,7 @@ impl JotApp {
         };
 
         let enter = ctx.input(|i| i.key_pressed(Key::Enter) && i.modifiers.is_none());
+        let hint = self.i18n.tr(if self.note.is_some() { "A title on the first line, then anything." } else { "What's on your mind today?" });
         let available = ui.available_height();
         let mut changed = false;
         egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(available - 34.0).show(ui, |ui| {
@@ -661,7 +929,7 @@ impl JotApp {
                         .desired_width(f32::INFINITY)
                         .desired_rows(24)
                         .lock_focus(true)
-                        .hint_text(RichText::new(self.i18n.tr("What's on your mind today?")).size(BODY).color(c.dim))
+                        .hint_text(RichText::new(hint).size(BODY).color(c.dim))
                         .layouter(&mut layouter),
                 );
                 changed = response.changed();
@@ -686,12 +954,28 @@ impl JotApp {
                 ui.horizontal(|ui| {
                     let count = self.journal.as_ref().map_or(0, Journal::len);
                     let left = format!("{}  ·  {}", self.i18n.tr_n("%n entries", count), self.dir.display());
-                    ui.label(RichText::new(left).size(12.0).color(c.dim));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(RichText::new(self.i18n.tr("? for shortcuts")).size(12.0).color(c.dim));
                         ui.add_space(12.0);
+                        if self.remote.is_some() {
+                            let (text, color) = match (&self.job, &self.sync_error) {
+                                (Some(_), _) => (self.i18n.tr("Syncing…"), c.dim),
+                                (None, Some(_)) => (self.i18n.tr("Sync failed"), c.red),
+                                (None, None) => (self.i18n.tr("Synced"), c.dim),
+                            };
+                            let status = ui.add(egui::Label::new(RichText::new(text).size(12.0).color(color)).sense(Sense::click()));
+                            if status.clicked() {
+                                self.settings.open = true;
+                            }
+                            ui.add_space(12.0);
+                        }
                         let status = if self.dirty { self.i18n.tr("Saving…") } else { self.i18n.tr("Saved") };
                         ui.label(RichText::new(status).size(12.0).color(c.dim));
+                        ui.add_space(12.0);
+                        // The folder gets whatever room is left, cut short if need be.
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(egui::Label::new(RichText::new(left).size(12.0).color(c.dim)).truncate());
+                        });
                     });
                 });
             });
@@ -701,7 +985,10 @@ impl JotApp {
     fn toast(&mut self, ctx: &egui::Context) {
         let Some(deleted) = &self.deleted else { return };
         let c = self.theme.colors.clone();
-        let message = self.i18n.tr("Entry from %1 moved to the trash").replace("%1", &self.i18n.day_name(deleted.date, self.today));
+        let message = match deleted.doc {
+            Doc::Day(date) => self.i18n.tr("Entry from %1 moved to the trash").replace("%1", &self.i18n.day_name(date, self.today)),
+            Doc::Note(_) => self.i18n.tr("Note “%1” moved to the trash").replace("%1", &journal::title(&deleted.text)),
+        };
         let mut undo = false;
         egui::Area::new(Id::unique("jot-toast")).anchor(Align2::CENTER_BOTTOM, Vec2::new(150.0, -48.0)).show(ctx, |ui| {
             Frame::new()
@@ -741,6 +1028,8 @@ impl JotApp {
             ("U", self.i18n.tr("Bring back a deleted entry")),
             ("Ctrl+Z  Ctrl+Shift+Z", self.i18n.tr("Undo and redo typing")),
             ("?  F1", self.i18n.tr("Show or hide shortcuts")),
+            ("Ctrl+N", self.i18n.tr("New note")),
+            ("Ctrl+,", self.i18n.tr("Settings")),
             ("Ctrl+Q  Q", self.i18n.tr("Quit")),
         ];
         let modal = egui::Modal::new(Id::unique("jot-help"))
@@ -772,6 +1061,178 @@ impl JotApp {
     }
 }
 
+impl JotApp {
+    fn settings_dialog(&mut self, ctx: &egui::Context) {
+        if !self.settings.open {
+            return;
+        }
+        let c = self.theme.colors.clone();
+        let busy = self.job.as_ref().map(|(label, _)| self.i18n.tr(label));
+        let heading = |text: String| RichText::new(text).family(FontFamily::Name(BOLD.into())).color(c.strong);
+        let modal = egui::Modal::new(Id::unique("jot-settings"))
+            .backdrop_color(Color32::from_black_alpha(150))
+            .frame(
+                Frame::new()
+                    .fill(c.raised)
+                    .stroke(Stroke::new(1.0, c.muted))
+                    .corner_radius(CornerRadius::same(self.theme.radius() as u8))
+                    .inner_margin(Margin::same(28)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(480.0);
+                ui.label(RichText::new(self.i18n.tr("Settings")).size(19.0).family(FontFamily::Name(BOLD.into())).color(c.strong));
+                ui.add_space(16.0);
+
+                ui.label(heading(self.i18n.tr("Language")));
+                ui.add_space(4.0);
+                let chosen = self.i18n.chosen();
+                let automatic = self.i18n.tr("Automatic (system)");
+                let name = |code: &Option<String>| match code {
+                    Some(code) => LANGUAGES.iter().find(|(c, _)| c == code).map_or(code.clone(), |(_, n)| (*n).to_owned()),
+                    None => automatic.clone(),
+                };
+                let mut pick = None;
+                egui::ComboBox::from_id_salt("jot-language").width(240.0).selected_text(name(&chosen)).show_ui(ui, |ui| {
+                    let options = std::iter::once(None).chain(LANGUAGES.iter().map(|(c, _)| Some((*c).to_owned())));
+                    for code in options {
+                        if ui.selectable_label(chosen == code, name(&code)).clicked() {
+                            pick = Some(code);
+                        }
+                    }
+                });
+                if let Some(Err(e)) = pick.map(|code| self.i18n.choose(code.as_deref())) {
+                    self.error = Some(e.to_string());
+                }
+
+                ui.add_space(20.0);
+                ui.label(heading(self.i18n.tr("Sync")));
+                ui.label(RichText::new(self.i18n.tr("Keep the journal in a Git repository to write on several computers.")).size(13.0).color(c.dim));
+                ui.add_space(8.0);
+                match self.remote.clone() {
+                    Some(url) => self.sync_connected(ui, &c, &url, busy.is_some()),
+                    None => self.sync_setup(ui, &c, busy.is_some()),
+                }
+                if let Some(label) = &busy {
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new(label).color(c.dim));
+                    });
+                }
+                if let Some(error) = &self.sync_error {
+                    ui.add_space(8.0);
+                    egui::ScrollArea::vertical().id_salt("jot-sync-error").max_height(90.0).show(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(error).size(12.0).color(c.red)).selectable(true));
+                    });
+                }
+            });
+        if modal.should_close() {
+            self.settings.open = false;
+        }
+    }
+
+    fn sync_connected(&mut self, ui: &mut egui::Ui, c: &Colors, url: &str, busy: bool) {
+        ui.label(RichText::new(self.i18n.tr("Connected to %1").replace("%1", url)).color(c.text));
+        if let Some(at) = self.synced_at {
+            ui.label(RichText::new(self.i18n.tr("Last synced at %1").replace("%1", &at.format("%H:%M").to_string())).size(12.0).color(c.dim));
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui.add_enabled(!busy, egui::Button::new(self.i18n.tr("Sync now"))).clicked() {
+                self.sync_now();
+            }
+            if ui.add_enabled(!busy, egui::Button::new(RichText::new(self.i18n.tr("Disconnect")).color(c.red))).clicked() {
+                self.start("Syncing…", |dir| sync::disconnect(&dir).map(|()| Done::Disconnected));
+            }
+        });
+    }
+
+    fn sync_setup(&mut self, ui: &mut egui::Ui, c: &Colors, busy: bool) {
+        let before = self.settings.source;
+        ui.horizontal(|ui| {
+            let s = &mut self.settings.source;
+            ui.selectable_value(s, Source::Service(Service::GitHub), "GitHub");
+            ui.selectable_value(s, Source::Service(Service::GitLab), "GitLab");
+            ui.selectable_value(s, Source::Url, self.i18n.tr("Other Git server"));
+        });
+        if self.settings.source != before {
+            self.settings.public = None;
+            self.sync_error = None;
+        }
+        ui.add_space(8.0);
+        match self.settings.source {
+            Source::Url => {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings.url)
+                        .hint_text("git@git.example.com:me/journal.git")
+                        .desired_width(f32::INFINITY)
+                        .margin(Margin::symmetric(10, 8)),
+                );
+                ui.label(RichText::new(self.i18n.tr("Any Git server. Signs in with your SSH key or Git credentials.")).size(12.0).color(c.dim));
+                ui.add_space(6.0);
+                let ready = !busy && !self.settings.url.trim().is_empty();
+                if ui.add_enabled(ready, egui::Button::new(self.i18n.tr("Connect"))).clicked() {
+                    self.connect(self.settings.url.trim().to_owned(), None);
+                }
+            }
+            Source::Service(service) => {
+                let loaded = self.settings.repos.as_ref().filter(|(s, _)| *s == service).map(|(_, r)| r.clone());
+                let Some(repos) = loaded else {
+                    if !busy && self.sync_error.is_none() {
+                        self.start("Loading repositories…", move |_| sync::repos(service).map(|r| Done::Repos(service, r)));
+                    }
+                    return;
+                };
+                if let Some(repo) = self.settings.public.clone() {
+                    ui.label(RichText::new(self.i18n.tr("%1 is public: anyone could read your journal.").replace("%1", &repo.name)).color(c.red));
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(!busy, egui::Button::new(self.i18n.tr("Use anyway"))).clicked() {
+                            self.connect(repo.url.clone(), repo.helper.clone());
+                        }
+                        if ui.button(self.i18n.tr("Cancel")).clicked() {
+                            self.settings.public = None;
+                        }
+                    });
+                    return;
+                }
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.settings.filter)
+                        .hint_text(self.i18n.tr("Filter repositories"))
+                        .desired_width(f32::INFINITY)
+                        .margin(Margin::symmetric(10, 8)),
+                );
+                ui.add_space(4.0);
+                let filter = self.settings.filter.to_lowercase();
+                let shown: Vec<&Repo> = repos.iter().filter(|r| r.name.to_lowercase().contains(&filter)).collect();
+                if shown.is_empty() {
+                    ui.label(RichText::new(self.i18n.tr("No repositories")).color(c.dim));
+                }
+                let mut picked = None;
+                egui::ScrollArea::vertical().id_salt("jot-repos").max_height(220.0).min_scrolled_height(220.0).show(ui, |ui| {
+                    for repo in shown {
+                        let (visibility, color) = if repo.private { (self.i18n.tr("private"), c.dim) } else { (self.i18n.tr("public"), c.red) };
+                        let row = ui.add_enabled(
+                            !busy,
+                            egui::Button::new(RichText::new(&repo.name).color(c.text))
+                                .right_text(RichText::new(visibility).size(12.0).color(color))
+                                .frame(false)
+                                .min_size(Vec2::new(ui.available_width(), 28.0)),
+                        );
+                        if row.clicked() {
+                            picked = Some(repo.clone());
+                        }
+                    }
+                });
+                match picked {
+                    Some(repo) if repo.private => self.connect(repo.url, repo.helper),
+                    Some(repo) => self.settings.public = Some(repo),
+                    None => {}
+                }
+            }
+        }
+    }
+}
+
 impl eframe::App for JotApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.tick(ctx);
@@ -792,10 +1253,29 @@ impl eframe::App for JotApp {
 
         self.toast(&ctx);
         self.help(&ctx);
+        self.settings_dialog(&ctx);
     }
 
     fn on_exit(&mut self) {
         self.save();
+        // Hand the last words to the repository, waiting five seconds at most.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        if let Some((_, rx)) = self.job.take() {
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(Ok(Done::Disconnected)) => self.remote = None,
+                Ok(_) => {}
+                // Still running: never start a second git beside it.
+                Err(_) => return,
+            }
+        }
+        if self.remote.is_some() && self.unsynced {
+            let (tx, rx) = mpsc::channel();
+            let dir = self.dir.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(sync::sync(&dir));
+            });
+            let _ = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        }
     }
 }
 
@@ -927,8 +1407,11 @@ mod screenshots {
     use super::*;
     use egui_kittest::Harness;
 
-    fn write(dir: &std::path::Path, date: NaiveDate, text: &str) {
-        std::fs::write(dir.join(journal::file_name(date)), text).unwrap();
+    fn write(dir: &std::path::Path, doc: impl Into<Doc>, text: &str) {
+        let doc = doc.into();
+        let month = dir.join(doc.date().format("%Y-%m").to_string());
+        std::fs::create_dir_all(&month).unwrap();
+        std::fs::write(month.join(journal::file_name(doc)), text).unwrap();
     }
 
     #[test]
@@ -947,6 +1430,10 @@ mod screenshots {
         write(&dir, today - Days::days(6), "Rainy. Fixed the squeaky rear brake.\n");
         write(&dir, today - Days::days(9), "# Weekend trip\nPack the tent and the small stove.\n");
         write(&dir, today - Days::days(34), "Podcast notes: interviews feel better at 30 minutes.\n");
+        let noon = |d: NaiveDate, h, m| Doc::Note(d.and_hms_opt(h, m, 0).unwrap());
+        write(&dir, noon(today, 9, 15), "# Groceries\n- oat milk\n- lemons\n- basil\n");
+        write(&dir, noon(today - Days::days(2), 18, 40), "# Talk outline\n1. Why plain files\n2. Sync with git\n3. Questions\n");
+        write(&dir, noon(today - Days::days(12), 7, 5), "# Gift ideas\n- a good pen\n- the lighthouse book\n");
 
         let language = tmp.path().join("language");
         std::fs::write(&language, std::env::var("JOT_LANG").unwrap_or_else(|_| "en".into())).unwrap();
@@ -994,5 +1481,59 @@ mod screenshots {
         harness.key_press(Key::U);
         harness.run_steps(3);
         assert!(harness.state().journal.as_ref().unwrap().has(today - Days::days(3)));
+
+        // Notes: the tab opens the newest one; Ctrl+N starts another.
+        let ctx = harness.ctx.clone();
+        harness.state_mut().show_notes(&ctx);
+        shot(&mut harness, "notes");
+        assert_eq!(harness.state().note, Some(today.and_hms_opt(9, 15, 0).unwrap()));
+        harness.key_press_modifiers(Modifiers::COMMAND, Key::N);
+        harness.event(Event::Text("Call the plumber".into()));
+        harness.run_steps(2);
+        harness.state_mut().save();
+        shot(&mut harness, "note-new");
+        assert_eq!(harness.state().journal.as_ref().unwrap().notes("plumber").len(), 1);
+        harness.state_mut().go_to(&ctx, today);
+        harness.run_steps(2);
+
+        // Another computer's lines land on disk while typing: both stay.
+        let file = harness.state().journal.as_ref().unwrap().path(today);
+        let on_disk = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, format!("{on_disk}From the laptop.\n")).unwrap();
+        harness.state_mut().buffer.push_str("Typed here.\n");
+        harness.state_mut().dirty = true;
+        harness.state_mut().save();
+        let merged = std::fs::read_to_string(&file).unwrap();
+        assert!(merged.contains("From the laptop.") && merged.contains("Typed here.") && merged.contains("A slow Sunday"), "{merged}");
+
+        // Settings: a made-up repository list (no gh or glab is run), the
+        // public-repo warning, then a real connect to a local bare repository.
+        let repo = |name: &str, private| Repo { name: name.into(), url: String::new(), private, helper: None };
+        harness.state_mut().settings.repos =
+            Some((Service::GitHub, vec![repo("me/journal", true), repo("me/notes", true), repo("me/dotfiles", false)]));
+        harness.key_press_modifiers(Modifiers::COMMAND, Key::Comma);
+        shot(&mut harness, "settings");
+        assert!(harness.state().settings.open);
+        harness.state_mut().settings.public = Some(repo("me/dotfiles", false));
+        shot(&mut harness, "settings-public");
+        harness.state_mut().settings.public = None;
+
+        let remote = tmp.path().join("remote.git");
+        assert!(std::process::Command::new("git").args(["init", "--quiet", "--bare"]).arg(&remote).status().unwrap().success());
+        harness.state_mut().settings.source = Source::Url;
+        harness.state_mut().settings.url = remote.display().to_string();
+        shot(&mut harness, "settings-url");
+        let url = harness.state().settings.url.clone();
+        harness.state_mut().connect(url, None);
+        for _ in 0..200 {
+            harness.run_steps(1);
+            if harness.state().job.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(harness.state().sync_error, None);
+        assert!(harness.state().remote.is_some());
+        shot(&mut harness, "settings-synced");
     }
 }

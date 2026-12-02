@@ -21,8 +21,9 @@ const USAGE: &str = "Usage: jot [command] [--dir PATH] [--json]
   jot skill install       install the agent skill for Claude Code
   jot help                show this help
 
-A DAY is YYYY-MM-DD, today, or yesterday. Entries are Markdown files named
-YYYY-MM-DD.md in ~/Documents/Journal (or $JOT_DIR, or --dir).
+A DAY is YYYY-MM-DD, today, or yesterday. Entries are Markdown files in a
+folder per month, YYYY-MM/J_YYYY-MM-DD.md, beside notes named
+YYYY-MM/N_YYYY-MM-DD_HHMM.md, in ~/Documents/Journal (or $JOT_DIR, or --dir).
 ";
 
 const SKILL: &str = "---
@@ -32,9 +33,11 @@ description: Read, search, and add to the user's daily journal kept by the Jot a
 
 # Jot journal
 
-Jot keeps one Markdown file per day, `YYYY-MM-DD.md`, in one folder
-(`jot path` prints it). Use the CLI; every command takes `--json`, exits 0 on
-success and 1 on failure with the error on stderr.
+Jot keeps one Markdown file per day, `YYYY-MM/J_YYYY-MM-DD.md`, and loose
+notes, `YYYY-MM/N_YYYY-MM-DD_HHMM.md` (named after the minute they were
+started, title on the first line), in one folder (`jot path` prints it). The
+commands below work on days; read notes as files. Every command takes
+`--json`, exits 0 on success and 1 on failure with the error on stderr.
 
 - `jot today --json` — today's entry.
 - `jot add \"TEXT\"` — add a paragraph to the end of today's entry (or pipe stdin).

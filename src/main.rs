@@ -1,10 +1,11 @@
-//! Jot — a daily Markdown journal for Omarchy.
+//! Jot — a daily Markdown journal and notes in plain files.
 
 mod app;
 mod cli;
 mod i18n;
 mod journal;
 mod markdown;
+mod sync;
 mod theme;
 
 use eframe::egui;
