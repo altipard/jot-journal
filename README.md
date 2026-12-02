@@ -95,10 +95,15 @@ The journal lives in `~/Documents/Journal`; set `JOT_DIR` or pass
 
 ## Development
 
+With [just](https://github.com/casey/just) (`just` lists every task):
+
 ```sh
-bin/test         # tests
-bin/screenshots  # renders the window offscreen into docs/shots
-bin/build        # target/release/jot
+just run         # open the window
+just check       # clippy and tests
+just shots de    # render the window offscreen into docs/shots
+just install     # Jot.app on macOS, a pacman package on Arch
 ```
+
+The same tasks work without just through the scripts in `bin/`.
 
 Built with [egui](https://github.com/emilk/egui). MIT licensed.
