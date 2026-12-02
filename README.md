@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="pkgbuild/jot.svg" alt="Jot logo: a dark page on a yellow tile" width="96">
+</p>
+
 <h1 align="center">Jot</h1>
 
 <p align="center">
@@ -32,12 +36,17 @@ You need [Rust](https://rustup.rs).
 cargo install --git https://github.com/altipard/jot-journal
 ```
 
-This puts `jot` into `~/.cargo/bin`. On Arch, `bin/install` builds a pacman
-package with a launcher entry instead.
+This puts the `jot` command into `~/.cargo/bin`. For a launcher entry, run
+the script for your system from a clone instead:
+
+- **macOS:** `bin/install-macos` adds `Jot.app` to `~/Applications`, for
+  Spotlight, Launchpad, and the Dock. Needs ImageMagick for the icon.
+- **Arch:** `bin/install` builds and installs a pacman package.
 
 > [!NOTE]
-> macOS ships an unrelated `/usr/bin/jot`. Keep `~/.cargo/bin` before
-> `/usr/bin` in your `PATH` (rustup does this by default).
+> macOS ships an unrelated `/usr/bin/jot`. If `which jot` prints
+> `/usr/bin/jot`, add `export PATH="$HOME/.cargo/bin:$PATH"` at the end of
+> `~/.zshrc`.
 
 ## Sync
 

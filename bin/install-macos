@@ -1,0 +1,63 @@
+#!/bin/sh
+# Builds Jot and installs it as Jot.app into DIR (default ~/Applications),
+# so Spotlight, Launchpad, and the Dock find it.
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+DEST="${1:-$HOME/Applications}"
+APP="$DEST/Jot.app"
+VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -n 1)"
+
+command -v magick >/dev/null || { echo "install-macos: needs ImageMagick for the icon (brew install imagemagick)" >&2; exit 1; }
+"$ROOT/bin/build"
+
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+ICONSET="$WORK/jot.iconset"
+mkdir "$ICONSET"
+for size in 16 32 128 256 512; do
+  for scale in 1 2; do
+    px=$((size * scale))
+    if [ "$scale" = 2 ]; then name="icon_${size}x${size}@2x.png"; else name="icon_${size}x${size}.png"; fi
+    # Apple's grid: the shape takes 824 of 1024 px, centred, like every Dock icon.
+    inner=$((px * 824 / 1024))
+    magick -background none -density 1200 "$ROOT/pkgbuild/jot.svg" -resize "${inner}x${inner}" \
+      -gravity center -extent "${px}x${px}" "$ICONSET/$name"
+  done
+done
+iconutil -c icns "$ICONSET" -o "$WORK/jot.icns"
+
+# An app started from Finder gets a bare PATH; keep this shell's, so sync
+# finds git, gh, and glab.
+path_xml="$(printf '%s' "$PATH" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')"
+
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+cp "$ROOT/target/release/jot" "$APP/Contents/MacOS/jot"
+cp "$WORK/jot.icns" "$APP/Contents/Resources/jot.icns"
+cat > "$APP/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>Jot</string>
+  <key>CFBundleDisplayName</key><string>Jot</string>
+  <key>CFBundleIdentifier</key><string>io.github.altipard.jot</string>
+  <key>CFBundleExecutable</key><string>jot</string>
+  <key>CFBundleIconFile</key><string>jot</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
+  <key>CFBundleVersion</key><string>$VERSION</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>LSEnvironment</key>
+  <dict>
+    <key>PATH</key><string>$path_xml</string>
+  </dict>
+</dict>
+</plist>
+PLIST
+
+# Refreshes the icon and the Spotlight entry of an app installed before.
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP" 2>/dev/null || true
+echo "Installed $APP"
