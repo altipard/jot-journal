@@ -1,7 +1,7 @@
 pkgname=jot
 pkgver=0.2.0
 pkgrel=1
-pkgdesc='A daily Markdown journal for Omarchy'
+pkgdesc='A daily Markdown journal and notes in plain files'
 arch=('x86_64' 'aarch64')
 license=('MIT')
 depends=('gcc-libs' 'glibc' 'libxkbcommon' 'wayland' 'vulkan-icd-loader' 'libglvnd' 'fontconfig')

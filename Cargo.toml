@@ -1,7 +1,8 @@
 [package]
 name = "jot"
 version = "0.2.0"
-description = "A daily Markdown journal for Omarchy"
+description = "A daily Markdown journal and notes in plain files"
+repository = "https://github.com/altipard/jot-journal"
 license = "MIT"
 edition = "2024"
 

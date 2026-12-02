@@ -1,45 +1,57 @@
-# Jot
+<h1 align="center">Jot</h1>
+
+<p align="center">
+  <b>A daily Markdown journal and notes, in plain files.</b><br>
+  Opens on today. No save button, no account, no lock-in.
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
+  <img src="https://img.shields.io/badge/rust-2024-dea584?logo=rust&logoColor=white" alt="Rust 2024">
+  <img src="https://img.shields.io/badge/platform-Linux%20%C2%B7%20macOS-lightgrey" alt="Linux and macOS">
+</p>
 
 ![Jot showing today's entry](docs/screenshot.png)
 
-A daily Markdown journal for Omarchy. Jot opens on today; write, close it,
-and come back tomorrow. Each day is one plain `YYYY-MM-DD.md` file in
-`~/Documents/Journal`, saved atomically a moment after you stop typing, so
-there is no save button and nothing to lose. Edits made by other tools show
-up in the window right away.
+- **One file per day**, plus as many notes as you like, as Markdown in month
+  folders: `2026-12/J_2026-12-02.md`, `2026-12/N_2026-12-02_1430.md`. Any
+  editor, grep, or backup tool can read them.
+- **Saves itself** a moment after you stop typing. Markdown is formatted as
+  you type.
+- **Syncs through Git** with GitHub, GitLab, or any Git server, so every
+  computer shows the latest entries.
+- **Keyboard first.** Calendar, search, tasks, and trash with undo.
+- **English, Deutsch, Dansk.** Follows the [Omarchy](https://omarchy.org)
+  theme and language when present.
 
-- **Calendar and list.** A month calendar marks the days you wrote on; the
-  list below shows every entry, newest first, grouped by month.
-- **Live Markdown.** Headings grow, `**bold**`, `*italic*`, `` `code` ``,
-  `~~strike~~`, quotes, links, and `- [ ]` tasks are formatted as you type.
-  The marks stay visible but dim, so the cursor never jumps.
-  Lists continue on Enter, and Ctrl+Enter ticks a task.
-- **Easy deleting.** Right click a day (in the list or the calendar) and
-  pick *Move to trash*, or press Del. The entry goes to the trash, and a toast
-  offers to bring it back.
-- **Follows Omarchy.** The whole palette of the current theme, Hyprland's
-  window rounding, and the language from Setup > Language, all live.
+## Install
 
-## Shortcuts
+You need [Rust](https://rustup.rs).
 
-| Key | Action |
-| --- | --- |
-| `Ctrl+T`, `T` | Go to today |
-| `Alt+←` / `Alt+→`, `H` `L` | Previous or next day |
-| `Alt+↑` / `Alt+↓`, `J` `K` | Previous or next entry |
-| `Ctrl+F`, `/` | Search the journal (every word must match) |
-| `Esc` | Leave the editor to browse |
-| `Enter`, `Space` | Write in the selected day |
-| `Ctrl+Enter` | Tick or untick a task |
-| Right click | Day menu: open or delete |
-| `Ctrl+Del`, `Del` | Move the entry to the trash |
-| `U` | Bring back a deleted entry |
-| `Ctrl+Z`, `Ctrl+Shift+Z` | Undo and redo typing |
-| `?`, `F1` | Show or hide shortcuts |
-| `Ctrl+Q`, `Q` | Quit |
+```sh
+cargo install --git https://github.com/altipard/jot-journal
+```
 
-Single-letter keys only work while browsing, not while typing. A day left
-empty has no file.
+This puts `jot` into `~/.cargo/bin`. On Arch, `bin/install` builds a pacman
+package with a launcher entry instead.
+
+> [!NOTE]
+> macOS ships an unrelated `/usr/bin/jot`. Keep `~/.cargo/bin` before
+> `/usr/bin` in your `PATH` (rustup does this by default).
+
+## Sync
+
+Open **Settings** (top right, or `Ctrl+,`) > **Sync**:
+
+- **GitHub** or **GitLab**: pick a repository from your list. Needs a
+  signed-in [`gh`](https://cli.github.com) or [`glab`](https://gitlab.com/gitlab-org/cli)
+  (`gh auth login`).
+- **Other Git server**: paste any clone URL. Sign-in uses your SSH key or Git
+  credentials.
+
+Jot syncs on start, a few seconds after you stop typing, every five minutes,
+and on quit. A day written on two computers is merged line by line, so
+neither side is lost. Use a private repository: it is your journal.
 
 ## Command line
 
@@ -52,19 +64,32 @@ jot show DAY [--json]     # print a day
 jot list [--json]         # days with entries, newest first
 jot search WORDS [--json] # days whose entry contains every word
 jot path                  # print the journal folder
-jot skill install         # install an agent skill for Claude Code
+jot skill install         # teach Claude Code to read and add to the journal
 ```
 
-Commands need no display, exit 0 or 1, and print errors on stderr. Use
-`--dir PATH` or `$JOT_DIR` to keep the journal somewhere else.
+The journal lives in `~/Documents/Journal`; set `JOT_DIR` or pass
+`--dir PATH` to use another folder.
 
-## Build
+## Shortcuts
 
-Rust and [egui](https://github.com/emilk/egui) (eframe, wgpu).
+| Key | Action |
+| --- | --- |
+| `Ctrl+T` | Today |
+| `Alt+←` `Alt+→` | Previous or next day |
+| `Alt+↑` `Alt+↓` | Previous or next entry |
+| `Ctrl+F` | Search days and notes |
+| `Ctrl+N` | New note |
+| `Ctrl+Enter` | Tick a task |
+| `Ctrl+Del` | Move to trash (`U` brings it back) |
+| `Ctrl+,` | Settings |
+| `?` | All shortcuts |
+
+## Development
 
 ```sh
-bin/build        # target/release/jot
-bin/test         # unit tests
+bin/test         # tests
 bin/screenshots  # renders the window offscreen into docs/shots
-bin/install      # builds the Arch package and installs it into the launcher
+bin/build        # target/release/jot
 ```
+
+Built with [egui](https://github.com/emilk/egui). MIT licensed.
